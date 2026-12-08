@@ -1,0 +1,212 @@
+#?# ===================================================================
+#?# COMO ESTE SCRIPT FUNCIONA
+#?#  1. Verificações: root, comandos necessários e estado da RAID (storcli).
+#?#  2. Segurança: cada disco precisa existir, não pode estar montado nem
+#?#     em uso por LVM/RAID/swap, e não pode ter dados (a não ser que o
+#?#     script tenha sido gerado com a opção "forçar").
+#?#  3. Mostra o que será feito e pede que você digite FORMATAR.
+#?#  4. Faz backup do /etc/fstab.
+#?#  5. Para cada disco: cria a tabela de partições e uma partição que
+#?#     ocupa o disco inteiro, cria o sistema de arquivos com rótulo,
+#?#     cria o diretório de montagem e adiciona a linha no /etc/fstab.
+#?#  6. Monta tudo e mostra o resultado (df -h).
+#?# Se algo falhar, o script para na hora e diz como restaurar o fstab.
+#?# ===================================================================
+set -Eeuo pipefail
+shopt -s nullglob
+
+# ---------- Parâmetros (gerados pelo MDC) ----------
+DISKS=(@@DISKS@@)
+FS=@@FS@@
+PTABLE=@@PTABLE@@
+IDMODE=@@IDMODE@@
+MOUNT_PREFIX=@@MOUNT_PREFIX@@
+LABEL_PREFIX=@@LABEL_PREFIX@@
+START_INDEX=@@START_INDEX@@
+DRY_RUN=@@DRY_RUN@@
+FORCE=@@FORCE@@
+STORCLI_CHECK=@@STORCLI_CHECK@@
+STORCLI=/opt/MegaRAID/storcli/storcli64
+TWO_TIB=2199023255552
+
+log() { printf '\n[MDC] %s\n' "$*"; }
+die() {
+  printf '\n[MDC] ERRO: %s\n' "$*" >&2
+  if [ -n "${BACKUP:-}" ]; then printf '[MDC] Para desfazer as linhas do fstab: cp -a %s /etc/fstab\n' "$BACKUP" >&2; fi
+  exit 1
+}
+run() { if [ "$DRY_RUN" = 1 ]; then printf '  [dry-run] %s\n' "$*"; else "$@"; fi; }
+part_of() { case "$1" in *[0-9]) printf '%sp1' "$1" ;; *) printf '%s1' "$1" ;; esac; }
+
+case "$FS" in
+  ext4|ext3) MKFS=("mkfs.$FS" -F -L); PARTED_FS=$FS; PASS=2 ;;
+  xfs)       MKFS=(mkfs.xfs -f -L);   PARTED_FS=xfs;  PASS=0 ;;
+  vfat)      MKFS=(mkfs.vfat -F 32 -n); PARTED_FS=fat32; PASS=2 ;;
+  *) die "sistema de arquivos não suportado: $FS" ;;
+esac
+
+[ "$DRY_RUN" = 1 ] && log "MODO DRY-RUN: nada será alterado, os comandos serão apenas exibidos."
+
+#?
+#?# ---------- Passo 1: verificações gerais ----------
+[ "$(id -u)" -eq 0 ] || die "execute como root (sudo -i)"
+for c in parted partprobe blkid lsblk wipefs udevadm mountpoint "${MKFS[0]}"; do
+  command -v "$c" >/dev/null 2>&1 || die "comando não encontrado: $c (instale o pacote correspondente)"
+done
+
+if [ "$STORCLI_CHECK" = 1 ] && [ -x "$STORCLI" ]; then
+#?  # Mostra os arrays (virtual drives) e discos físicos da controladora,
+#?  # para conferir se a RAID está pronta e nada está em reconstrução.
+  log "Estado da controladora RAID (storcli):"
+  "$STORCLI" /c0/vall show || true
+  "$STORCLI" /c0/vall show all | grep -E "Properties|Active" || true
+  "$STORCLI" /c0/eall/sall show || true
+fi
+
+#?
+#?# ---------- Passo 2: checagens de segurança em cada disco ----------
+declare -A TABLE_OF=()
+i=$START_INDEX
+for d in "${DISKS[@]}"; do
+  dev=/dev/$d
+  mp=${MOUNT_PREFIX}${i}
+
+  [ -b "$dev" ] || die "$dev não existe"
+  [ "$(lsblk -dnro TYPE "$dev")" = disk ] || die "$dev não é um disco inteiro"
+
+#?  # Disco (ou alguma partição dele) montado ou usado como swap? Aborta.
+  mounts=$(lsblk -nro MOUNTPOINT "$dev" || true)
+  [ -z "${mounts//[[:space:]]/}" ] || die "$dev (ou uma partição dele) está montado ou em uso como swap"
+
+#?  # Disco usado por LVM, RAID de software (md) ou criptografia? Aborta.
+  for h in /sys/class/block/"$d"/holders/* /sys/class/block/"$d"/"$d"*/holders/*; do
+    die "$dev está em uso por $(basename "$h") (LVM/RAID/criptografia)"
+  done
+
+#?  # Disco com partições ou algum sistema de arquivos? Só segue com "forçar".
+  sig=$(blkid -p -o value -s TYPE -s PTTYPE "$dev" 2>/dev/null || true)
+  parts=$(lsblk -nro NAME "$dev" | wc -l)
+  if [ -n "$sig" ] || [ "$parts" -gt 1 ]; then
+    [ "$FORCE" = 1 ] || die "$dev já tem partições ou dados ($sig). Confira com 'lsblk -f $dev'; para apagar, gere o script com a opção forçar"
+  fi
+
+  if mountpoint -q "$mp"; then die "$mp já é um ponto de montagem"; fi
+  if [ -d "$mp" ] && [ -n "$(ls -A "$mp")" ]; then die "$mp existe e não está vazio"; fi
+  if awk -v m="$mp" '$1 !~ /^#/ && $2 == m { found = 1 } END { exit !found }' /etc/fstab; then
+    die "/etc/fstab já tem uma entrada para $mp"
+  fi
+
+#?  # Escolhe a tabela de partições. MBR (msdos) só enxerga até 2 TiB.
+  size=$(lsblk -bdno SIZE "$dev")
+  t=$PTABLE
+  if [ "$t" = auto ]; then
+    if [ "$size" -ge "$TWO_TIB" ]; then t=gpt; else t=msdos; fi
+  fi
+  if [ "$t" = msdos ] && [ "$size" -gt "$TWO_TIB" ]; then
+    die "$dev tem mais de 2 TiB; use tabela GPT"
+  fi
+  TABLE_OF[$d]=$t
+  i=$((i + 1))
+done
+
+#?
+#?# ---------- Passo 3: resumo e confirmação ----------
+log "Os discos abaixo serão APAGADOS e formatados em $FS:"
+i=$START_INDEX
+for d in "${DISKS[@]}"; do
+  printf '  /dev/%-10s %9s  %-24s -> %s (tabela %s)\n' "$d" \
+    "$(lsblk -dno SIZE "/dev/$d")" "$(lsblk -dno MODEL "/dev/$d" | sed 's/[[:space:]]*$//')" \
+    "${MOUNT_PREFIX}${i}" "${TABLE_OF[$d]}"
+  i=$((i + 1))
+done
+printf '\n'
+lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT
+
+if [ "$DRY_RUN" != 1 ]; then
+  printf '\nDigite FORMATAR para continuar (qualquer outra coisa cancela): '
+  read -r answer </dev/tty || die "não há terminal para confirmar"
+  [ "$answer" = FORMATAR ] || die "cancelado, nada foi alterado"
+fi
+
+#?
+#?# ---------- Passo 4: backup do /etc/fstab ----------
+BACKUP=/etc/fstab.mdc-$(date +%Y%m%d-%H%M%S)-$$.bak
+run cp -a /etc/fstab "$BACKUP"
+if [ "$DRY_RUN" != 1 ]; then
+  trap 'printf "\n[MDC] O script parou com erro. Para desfazer as linhas do fstab: cp -a %s /etc/fstab\n" "$BACKUP" >&2' ERR
+  log "Backup do fstab: $BACKUP"
+else
+  BACKUP=
+fi
+
+#?
+#?# ---------- Passo 5: particionar, formatar e registrar no fstab ----------
+i=$START_INDEX
+for d in "${DISKS[@]}"; do
+  dev=/dev/$d
+  part=$(part_of "$dev")
+  mp=${MOUNT_PREFIX}${i}
+  label=${LABEL_PREFIX}${i}
+  [ "$FS" = vfat ] && label=${label^^}
+  t=${TABLE_OF[$d]}
+
+  log "[$d] tabela $t, partição única ocupando o disco inteiro"
+  if [ "$FORCE" = 1 ]; then
+#?    # Apaga assinaturas antigas (tabela de partições, sistemas de arquivos).
+    while read -r p; do run wipefs -a "$p"; done < <(lsblk -nrpo NAME "$dev" | tail -n +2)
+    run wipefs -a "$dev"
+  fi
+  run parted -s -a optimal "$dev" mklabel "$t" mkpart primary "$PARTED_FS" 0% 100%
+  run partprobe "$dev"
+  run udevadm settle
+
+  if [ "$DRY_RUN" != 1 ]; then
+    for _ in $(seq 1 20); do [ -b "$part" ] && break; sleep 0.5; done
+    [ -b "$part" ] || die "a partição $part não apareceu"
+  fi
+
+  log "[$d] criando $FS em $part (rótulo $label)"
+  run "${MKFS[@]}" "$label" "$part"
+  run mkdir -p "$mp"
+
+#?  # Linha do fstab: <origem> <ponto de montagem> <tipo> <opções> <dump> <fsck>
+#?  # 'nofail' evita que o servidor trave no boot se o disco sumir.
+  if [ "$IDMODE" = uuid ]; then
+    if [ "$DRY_RUN" = 1 ]; then
+      src="UUID=<uuid-de-$part>"
+    else
+      uuid=$(blkid -s UUID -o value "$part")
+      [ -n "$uuid" ] || die "não consegui ler o UUID de $part"
+      src="UUID=$uuid"
+    fi
+  else
+    src="LABEL=$label"
+  fi
+  line=$(printf '%s\t%s\t%s\tdefaults,nofail\t0\t%s' "$src" "$mp" "$FS" "$PASS")
+  if [ "$DRY_RUN" = 1 ]; then
+    printf '  [dry-run] adicionar ao /etc/fstab: %s\n' "$line"
+  else
+    printf '%s\n' "$line" >> /etc/fstab
+  fi
+  i=$((i + 1))
+done
+
+#?
+#?# ---------- Passo 6: montar e conferir ----------
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  run systemctl daemon-reload
+fi
+MPS=()
+i=$START_INDEX
+for d in "${DISKS[@]}"; do
+  MPS+=("${MOUNT_PREFIX}${i}")
+  run mount "${MOUNT_PREFIX}${i}"
+  i=$((i + 1))
+done
+
+if [ "$DRY_RUN" = 1 ]; then
+  log "Dry-run concluído. Gere o script sem dry-run para aplicar."
+else
+  log "Concluído. Discos montados:"
+  df -hT "${MPS[@]}"
+fi

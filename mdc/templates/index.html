@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MDC - Manual Drive Configuration</title>
+<style>
+  :root { --fg:#1f2328; --muted:#59636e; --line:#d1d9e0; --bg:#f6f8fa; --accent:#0969da; --warn:#cf222e; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--fg); background:#fff; }
+  header { border-bottom:1px solid var(--line); padding:14px 24px; display:flex; align-items:baseline; gap:12px; }
+  header h1 { font-size:20px; margin:0; }
+  header span { color:var(--muted); font-size:13px; }
+  main { max-width:980px; margin:0 auto; padding:24px; }
+  form { display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:14px 20px; }
+  fieldset { border:1px solid var(--line); border-radius:8px; padding:12px 14px; margin:0; }
+  legend { font-weight:600; padding:0 4px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:6px 0 2px; }
+  select, input[type=text], input[type=number] { width:100%; padding:6px 8px; border:1px solid var(--line); border-radius:6px; font:inherit; background:#fff; }
+  .check { display:flex; gap:8px; align-items:center; color:var(--fg); font-size:14px; margin:6px 0; }
+  .hint { font-size:12px; color:var(--muted); }
+  .actions { grid-column:1/-1; display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  button { padding:8px 16px; border-radius:6px; border:1px solid var(--line); background:var(--bg); font:inherit; cursor:pointer; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  .warn { color:var(--warn); font-weight:600; }
+  .error { border:1px solid var(--warn); background:#ffebe9; padding:10px 14px; border-radius:6px; margin:16px 0; }
+  .result { margin-top:24px; }
+  .result-head { display:flex; justify-content:space-between; align-items:center; }
+  pre { background:#0d1117; color:#e6edf3; padding:16px; border-radius:8px; overflow:auto; max-height:70vh; font:12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  details { margin-top:28px; border-top:1px solid var(--line); padding-top:12px; }
+  table { border-collapse:collapse; width:100%; font-size:13px; margin:8px 0; }
+  td, th { border:1px solid var(--line); padding:6px 8px; text-align:left; }
+  th { background:var(--bg); }
+</style>
+</head>
+<body>
+<header><h1>MDC · Manual Drive Configuration</h1><span>v{{ version }}</span></header>
+<main>
+<form method="post">
+  <fieldset>
+    <legend>Sistema</legend>
+    <label for="os">Sistema operacional</label>
+    <select id="os" name="os">
+      <option value="linux" {{ 'selected' if form.os == 'linux' }}>Linux</option>
+      <option value="windows" {{ 'selected' if form.os == 'windows' }}>Windows (só verificação)</option>
+    </select>
+    <label for="fs">Sistema de arquivos</label>
+    <select id="fs" name="fs">
+      {% for v, t in [('ext4','Ext4'),('ext3','Ext3'),('xfs','XFS'),('vfat','FAT32')] %}
+      <option value="{{ v }}" {{ 'selected' if form.fs == v }}>{{ t }}</option>
+      {% endfor %}
+    </select>
+    <label for="table">Tabela de partições</label>
+    <select id="table" name="table">
+      <option value="gpt" {{ 'selected' if form.table == 'gpt' }}>GPT (recomendado)</option>
+      <option value="auto" {{ 'selected' if form.table == 'auto' }}>Automático (MBR &lt; 2 TiB, GPT acima)</option>
+      <option value="msdos" {{ 'selected' if form.table == 'msdos' }}>MBR / msdos (até 2 TiB)</option>
+    </select>
+  </fieldset>
+
+  <fieldset>
+    <legend>Discos secundários</legend>
+    <label class="check"><input type="radio" name="mode" value="count" {{ 'checked' if form.mode != 'list' }}> Sequenciais</label>
+    <label for="count">Quantidade</label>
+    <select id="count" name="count">
+      {% for n in counts %}<option value="{{ n }}" {{ 'selected' if form.count == n|string }}>{{ n }}</option>{% endfor %}
+    </select>
+    <label for="first">Primeiro disco</label>
+    <input id="first" type="text" name="first" value="{{ form.first }}">
+    <label class="check"><input type="radio" name="mode" value="list" {{ 'checked' if form.mode == 'list' }}> Lista própria</label>
+    <input type="text" name="devices" value="{{ form.devices }}" placeholder="sdb sdc nvme1n1">
+    <div class="hint">Use a lista para NVMe ou discos fora de sequência.</div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Montagem</legend>
+    <label for="ident">Identificação no fstab</label>
+    <select id="ident" name="ident">
+      <option value="uuid" {{ 'selected' if form.ident == 'uuid' }}>UUID</option>
+      <option value="label" {{ 'selected' if form.ident == 'label' }}>Label</option>
+    </select>
+    <label for="mount_prefix">Prefixo de montagem</label>
+    <input id="mount_prefix" type="text" name="mount_prefix" value="{{ form.mount_prefix }}">
+    <label for="label_prefix">Prefixo do rótulo</label>
+    <input id="label_prefix" type="text" name="label_prefix" value="{{ form.label_prefix }}">
+    <label for="start">Número inicial</label>
+    <input id="start" type="number" min="0" name="start" value="{{ form.start }}">
+    <div class="hint">Ex.: /disk + 1 → /disk1, /disk2… com rótulos disk1, disk2…</div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Opções</legend>
+    <label class="check"><input type="checkbox" name="explanations" {{ 'checked' if form.explanations == 'on' }}> Explicações no script</label>
+    <label class="check"><input type="checkbox" name="dry_run" {{ 'checked' if form.dry_run == 'on' }}> Dry-run (só mostra os comandos)</label>
+    <label class="check"><input type="checkbox" name="storcli" {{ 'checked' if form.storcli == 'on' }}> Consultar MegaRAID (storcli)</label>
+    <label class="check"><input type="checkbox" name="force" {{ 'checked' if form.force == 'on' }}> <span class="warn">Forçar: apagar discos que já têm dados</span></label>
+  </fieldset>
+
+  <div class="actions">
+    <button class="primary" type="submit" name="action" value="show">Gerar script</button>
+    <button type="submit" name="action" value="download">Baixar como mdc.sh</button>
+    <span class="warn">Não use se não souber exatamente o que está fazendo!</span>
+  </div>
+</form>
+
+{% if error %}<div class="error">{{ error }}</div>{% endif %}
+
+{% if script %}
+<section class="result">
+  <div class="result-head">
+    <h2>Script</h2>
+    <button type="button" id="copy">Copiar</button>
+  </div>
+  <pre id="script">{{ script }}</pre>
+  <p class="hint">Cole o bloco inteiro no prompt do servidor como root. O script confere os discos, mostra o resumo e só formata depois que você digitar <b>FORMATAR</b>.</p>
+</section>
+{% endif %}
+
+<details>
+  <summary>Ajuda</summary>
+  <p>Escolha o sistema, quantos arrays secundários existem e o sistema de arquivos. O script é gerado para todos os arrays de uma vez.
+     No Windows os discos normalmente já vêm prontos; o MDC só gera os comandos de verificação.</p>
+  <table>
+    <tr><th>Sistema de arquivos</th><th>Arquivo máx.</th><th>Partição máx.</th><th>Journaling</th><th>Notas</th></tr>
+    <tr><td>Ext4</td><td>16 TiB</td><td>1 EiB</td><td>Sim</td><td>Padrão moderno do Linux.</td></tr>
+    <tr><td>Ext3</td><td>2 TiB</td><td>32 TiB</td><td>Sim</td><td>Legado.</td></tr>
+    <tr><td>XFS</td><td>8 EiB</td><td>8 EiB</td><td>Metadados</td><td>Ótimo para arrays grandes (padrão no RHEL/Rocky).</td></tr>
+    <tr><td>FAT32</td><td>4 GiB</td><td>2 TiB (MBR)</td><td>Não</td><td>Só para compatibilidade.</td></tr>
+  </table>
+  <p>Discos maiores que 2 TiB precisam de tabela GPT. Ao calcular o tamanho de um array, considere a RAID (ex.: 5 discos de 1 TB em RAID 5 = 4 TB).</p>
+  <p>Criado por Roberto Pickart Violato.</p>
+</details>
+</main>
+<script>
+  const btn = document.getElementById('copy');
+  if (btn) btn.addEventListener('click', async () => {
+    const text = document.getElementById('script').innerText;
+    try { await navigator.clipboard.writeText(text); btn.textContent = 'Copiado!'; }
+    catch (e) { const r = document.createRange(); r.selectNodeContents(document.getElementById('script'));
+                const s = getSelection(); s.removeAllRanges(); s.addRange(r); btn.textContent = 'Selecionado, use Ctrl+C'; }
+    setTimeout(() => btn.textContent = 'Copiar', 2000);
+  });
+</script>
+</body>
+</html>
